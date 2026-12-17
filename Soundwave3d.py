@@ -1,63 +1,25 @@
+from pathlib import Path
+
 import streamlit as st
 import numpy as np
-import sounddevice as sd
-from scipy.signal import butter, filtfilt, correlate, hilbert
+import streamlit.components.v1 as components
 import plotly.graph_objects as go
-import time
+from audio_processing import recording_to_profile
 
 st.set_page_config(page_title="3D Acoustic Room Scanner", layout="wide")
 
 SAMPLE_RATE = 44100
-SPEED_OF_SOUND = 343.0
 
-def bandpass_filter(data, lowcut, highcut, fs, order=5):
-    nyq = 0.5 * fs
-    b, a = butter(order, [lowcut / nyq, highcut / nyq], btype='band')
-    return filtfilt(b, a, data)
+browser_audio = components.declare_component(
+    "browser_audio",
+    path=str(Path(__file__).parent / "browser_audio"),
+)
 
-def generate_chirp(duration=0.004, f0=17000, f1=20000):
-    t = np.linspace(0, duration, int(SAMPLE_RATE * duration), endpoint=False)
-    chirp = np.sin(2 * np.pi * (f0 * t + ((f1 - f0) / (2 * duration)) * t**2))
-    return chirp * np.hanning(len(chirp))
 
-def ping_channel(channel_idx, volume=0.85):
-    """Emits an ultrasonic chirp on Left (0) or Right (1) speaker and records echo."""
-    total_dur = 0.06  # ~10 meters round-trip window
-    chirp = generate_chirp()
-    
-    # Create stereo output buffer (N samples, 2 channels)
-    tx_stereo = np.zeros((int(SAMPLE_RATE * total_dur), 2), dtype='float64')
-    tx_stereo[:len(chirp), channel_idx] = volume * chirp
-
-    recording = sd.playrec(tx_stereo, samplerate=SAMPLE_RATE, channels=1, dtype='float64')
-    sd.wait()
-    rx_mono = recording.flatten()
-
-    # Filter out audible room noise
-    filtered = bandpass_filter(rx_mono, 16500, 20500, SAMPLE_RATE)
-    
-    # Matched filter (cross-correlation) + Hilbert envelope
-    corr = correlate(filtered, chirp, mode='valid')
-    envelope = np.abs(hilbert(corr))
-
-    # Align t=0 to direct speaker-to-mic acoustic leak
-    direct_idx = np.argmax(envelope[:int(SAMPLE_RATE * 0.015)])
-    echo = envelope[direct_idx:]
-    
-    distances = (np.arange(len(echo)) / SAMPLE_RATE) * SPEED_OF_SOUND / 2.0
-    mask = (distances >= 0.25) & (distances <= 4.0)
-    
-    dist_axis = distances[mask]
-    amp_axis = echo[mask]
-    if np.max(amp_axis) > 0:
-        amp_axis = amp_axis / np.max(amp_axis)
-        
-    return dist_axis, amp_axis
-
-def scan_3d_slice(yaw_deg, pitch_deg, threshold=0.35):
-    """Pings Left and Right speakers to triangulate X, Y, Z coordinates of objects."""
-    dists, amp_L = ping_channel(0) # Left speaker
-    _, amp_R = ping_channel(1)     # Right speaker
+def scan_3d_slice(yaw_deg, pitch_deg, threshold, recordings, sample_rate):
+    """Triangulate a point-cloud slice from the browser's two microphone recordings."""
+    dists, amp_L = recording_to_profile(recordings[0], sample_rate)
+    _, amp_R = recording_to_profile(recordings[1], sample_rate)
 
     # Ensure identical array lengths
     min_len = min(len(dists), len(amp_L), len(amp_R))
@@ -65,10 +27,10 @@ def scan_3d_slice(yaw_deg, pitch_deg, threshold=0.35):
 
     # Combined reflection strength
     total_amp = (amp_L + amp_R) / 2.0
-    
+
     # Find strong reflection peaks above threshold
     detected_indices = np.where(total_amp > threshold)[0]
-    
+
     # Downsample dense clusters so the 3D plot renders cleanly
     detected_indices = detected_indices[::4]
 
@@ -79,21 +41,21 @@ def scan_3d_slice(yaw_deg, pitch_deg, threshold=0.35):
     for idx in detected_indices:
         r = dists[idx]
         strength = total_amp[idx]
-        
+
         # Estimate horizontal azimuth angle (-35° Left to +35° Right) from L/R amplitude ratio
         lr_diff = (amp_R[idx] - amp_L[idx]) / (amp_R[idx] + amp_L[idx] + 1e-6)
         azimuth_rad = yaw_rad + (lr_diff * np.radians(35))
-        
+
         # Spherical to 3D Cartesian conversion (Y = Depth forward, X = Left/Right, Z = Height)
         x = r * np.cos(pitch_rad) * np.sin(azimuth_rad)
         y = r * np.cos(pitch_rad) * np.cos(azimuth_rad)
         z = r * np.sin(pitch_rad)
-        
+
         points.append({
             "x": x, "y": y, "z": z,
             "dist": r, "strength": strength
         })
-        
+
     return points
 
 # --- STREAMLIT UI & STATE ---
@@ -101,35 +63,56 @@ if "cloud_points" not in st.session_state:
     st.session_state.cloud_points = []
 if "auto_sweep" not in st.session_state:
     st.session_state.auto_sweep = False
+if "last_capture_id" not in st.session_state:
+    st.session_state.last_capture_id = None
 
 st.title("🧊 3D Acoustic Room Point-Cloud Scanner")
 st.markdown(
-    "Uses **Left/Right stereo speaker ping triangulation** combined with laptop orientation "
-    "to build a 3D spatial point cloud of walls and objects."
+    "Uses browser microphone and stereo speaker access to build a 3D spatial point cloud. "
+    "Capture and playback run in your browser; the Streamlit server processes the recordings."
 )
 
 # Sidebar Controls
 with st.sidebar:
     st.header("🎛️ Sonar Controls")
     threshold = st.slider("Echo Detection Threshold", 0.15, 0.85, 0.35, 0.05)
-    
+
     st.subheader("🧭 Manual Sensor Orientation")
     st.caption("Adjust sliders as you rotate or tilt your laptop to paint the room in 3D:")
     yaw = st.slider("Horizontal Angle / Yaw (°)", -60, 60, 0, 5)
     pitch = st.slider("Vertical Tilt / Pitch (°)", -30, 30, 0, 5)
-    
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("📡 Capture Slice", use_container_width=True):
-            new_pts = scan_3d_slice(yaw, pitch, threshold)
-            st.session_state.cloud_points.extend(new_pts)
-    with col2:
-        if st.button("🗑️ Clear 3D Map", use_container_width=True):
-            st.session_state.cloud_points = []
-            st.rerun()
 
-    st.divider()
     st.session_state.auto_sweep = st.checkbox("🔄 Continuous Live 3D Scan")
+    st.caption("Avoid headphones and allow microphone access for browser-based capture.")
+    capture_result = browser_audio(
+        sample_rate=SAMPLE_RATE,
+        auto_sweep=st.session_state.auto_sweep,
+        key="browser_audio",
+    )
+    if st.button("🗑️ Clear 3D Map", use_container_width=True):
+        st.session_state.cloud_points = []
+        st.rerun()
+
+if (
+    isinstance(capture_result, dict)
+    and capture_result.get("id") != st.session_state.last_capture_id
+):
+    st.session_state.last_capture_id = capture_result.get("id")
+    if capture_result.get("error"):
+        st.sidebar.error(capture_result["error"])
+    elif capture_result.get("recordings"):
+        try:
+            new_pts = scan_3d_slice(
+                yaw,
+                pitch,
+                threshold,
+                capture_result["recordings"],
+                capture_result["sample_rate"],
+            )
+        except ValueError as error:
+            st.sidebar.error(str(error))
+        else:
+            st.session_state.cloud_points.extend(new_pts)
 
 # Main 3D Viewport
 plot_placeholder = st.empty()
@@ -184,11 +167,4 @@ def render_3d_cloud():
     )
     plot_placeholder.plotly_chart(fig, use_container_width=True)
 
-if st.session_state.auto_sweep:
-    while st.session_state.auto_sweep:
-        new_pts = scan_3d_slice(yaw, pitch, threshold)
-        st.session_state.cloud_points.extend(new_pts)
-        render_3d_cloud()
-        time.sleep(0.15)
-else:
-    render_3d_cloud()
+render_3d_cloud()

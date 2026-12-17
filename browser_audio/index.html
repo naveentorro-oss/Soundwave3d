@@ -1,0 +1,220 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      body {
+        color: #31333f;
+        font-family: sans-serif;
+        font-size: 14px;
+        margin: 0;
+      }
+
+      button {
+        background: #ff4b4b;
+        border: 0;
+        border-radius: 0.5rem;
+        color: white;
+        cursor: pointer;
+        font-size: 14px;
+        font-weight: 600;
+        padding: 0.55rem 0.8rem;
+        width: 100%;
+      }
+
+      button:disabled {
+        cursor: wait;
+        opacity: 0.65;
+      }
+
+      #status {
+        line-height: 1.4;
+        margin-top: 0.5rem;
+      }
+    </style>
+  </head>
+  <body>
+    <button id="capture" type="button">Allow microphone and capture</button>
+    <div id="status" role="status">Use HTTPS and allow microphone access when prompted.</div>
+    <script>
+      const captureButton = document.getElementById("capture");
+      const status = document.getElementById("status");
+      let args = {};
+      let stream;
+      let audioContext;
+      let inputProcessor;
+      let activeChunks;
+      let captureBusy = false;
+      let autoSweep = false;
+      let captureCounter = 0;
+
+      function postMessage(type, data = {}) {
+        window.parent.postMessage(
+          { isStreamlitMessage: true, type, ...data },
+          "*"
+        );
+      }
+
+      function setValue(value) {
+        postMessage("streamlit:setComponentValue", { value, dataType: "json" });
+      }
+
+      function showError(message) {
+        status.textContent = message;
+        status.style.color = "#b42318";
+      }
+
+      function delay(milliseconds) {
+        return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+      }
+
+      async function initializeAudio() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error("Microphone access is unavailable. Open this app in a supported browser over HTTPS.");
+        }
+
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+        });
+
+        const requestedRate = Number(args.sample_rate) || 44100;
+        audioContext = new AudioContext({ sampleRate: requestedRate });
+        await audioContext.resume();
+
+        const input = audioContext.createMediaStreamSource(stream);
+        inputProcessor = audioContext.createScriptProcessor(512, 1, 1);
+        const mutedOutput = audioContext.createGain();
+        mutedOutput.gain.value = 0;
+        inputProcessor.onaudioprocess = (event) => {
+          if (!activeChunks) return;
+          const inputBuffer = event.inputBuffer;
+          activeChunks.push({
+            startTime: event.playbackTime - inputBuffer.duration,
+            samples: new Float32Array(inputBuffer.getChannelData(0)),
+          });
+        };
+        input.connect(inputProcessor);
+        inputProcessor.connect(mutedOutput);
+        mutedOutput.connect(audioContext.destination);
+      }
+
+      function makeChirp(sampleRate) {
+        const duration = 0.004;
+        const count = Math.floor(sampleRate * duration);
+        const samples = new Float32Array(count);
+        for (let i = 0; i < count; i += 1) {
+          const time = i / sampleRate;
+          const phase =
+            2 *
+            Math.PI *
+            (17000 * time + ((20000 - 17000) / (2 * duration)) * time * time);
+          const window = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (count - 1));
+          samples[i] = Math.sin(phase) * window;
+        }
+        return samples;
+      }
+
+      async function capturePing(channelIndex) {
+        const sampleRate = audioContext.sampleRate;
+        const chirp = makeChirp(sampleRate);
+        const output = audioContext.createBuffer(2, chirp.length, sampleRate);
+        output.getChannelData(channelIndex).set(chirp);
+
+        const startTime = audioContext.currentTime + 0.05;
+        const source = audioContext.createBufferSource();
+        source.buffer = output;
+        const gain = audioContext.createGain();
+        gain.gain.value = 0.85;
+        source.connect(gain);
+        gain.connect(audioContext.destination);
+
+        const chunks = [];
+        activeChunks = chunks;
+        source.start(startTime);
+        await delay(Math.ceil((startTime - audioContext.currentTime + 0.12) * 1000));
+        activeChunks = null;
+
+        const recordingStart = startTime - 0.02;
+        const recordingLength = Math.ceil(sampleRate * 0.12);
+        const recording = new Float32Array(recordingLength);
+        for (const chunk of chunks) {
+          const destinationOffset = Math.round((chunk.startTime - recordingStart) * sampleRate);
+          for (let i = 0; i < chunk.samples.length; i += 1) {
+            const destinationIndex = destinationOffset + i;
+            if (destinationIndex >= 0 && destinationIndex < recording.length) {
+              recording[destinationIndex] = chunk.samples[i];
+            }
+          }
+        }
+
+        return Array.from(recording, (sample) =>
+          Math.round(Math.max(-1, Math.min(1, sample)) * 32767)
+        );
+      }
+
+      async function captureSlice() {
+        if (captureBusy) return;
+        captureBusy = true;
+        captureButton.disabled = true;
+        status.style.color = "";
+        status.textContent = "Capturing left and right speaker echoes…";
+
+        try {
+          if (!stream) await initializeAudio();
+          const recordings = [
+            await capturePing(0),
+            await capturePing(1),
+          ];
+          captureCounter += 1;
+          setValue({
+            id: `${Date.now()}-${captureCounter}`,
+            sample_rate: audioContext.sampleRate,
+            recordings,
+          });
+          status.textContent = "Capture complete.";
+        } catch (error) {
+          let message = "Unable to access browser audio.";
+          if (error && error.name === "NotAllowedError") {
+            message = "Microphone permission was denied. Allow microphone access in your browser and try again.";
+          } else if (error && error.name === "NotFoundError") {
+            message = "No microphone was found for this browser.";
+          } else if (error && error.name === "NotReadableError") {
+            message = "The microphone is busy or unavailable.";
+          } else if (error instanceof Error) {
+            message = error.message;
+          }
+          showError(message);
+          captureCounter += 1;
+          setValue({ id: `${Date.now()}-${captureCounter}`, error: message });
+          autoSweep = false;
+        } finally {
+          captureBusy = false;
+          captureButton.disabled = false;
+          if (autoSweep && stream) {
+            window.setTimeout(captureSlice, 150);
+          }
+        }
+      }
+
+      captureButton.addEventListener("click", captureSlice);
+
+      window.addEventListener("message", (event) => {
+        if (!event.data || event.data.type !== "streamlit:render") return;
+        args = event.data.args || {};
+        const wasAutoSweeping = autoSweep;
+        autoSweep = Boolean(args.auto_sweep);
+        if (autoSweep && !wasAutoSweeping && stream && !captureBusy) {
+          window.setTimeout(captureSlice, 0);
+        }
+      });
+
+      postMessage("streamlit:componentReady", { apiVersion: 1 });
+      postMessage("streamlit:setFrameHeight", { height: 104 });
+    </script>
+  </body>
+</html>
